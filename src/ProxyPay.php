@@ -1,232 +1,359 @@
 <?php
+
+declare(strict_types=1);
+
 namespace stic\ProxyPayPHP;
 
-use GuzzleHttp\Promise\Promise;
 use GuzzleHttp\Client;
-use GuzzleHttp\Psr7\Request;
-use GuzzleHttp\Exception\ClientException;
-use Exception;
+use GuzzleHttp\ClientInterface;
+use GuzzleHttp\Exception\GuzzleException;
+use InvalidArgumentException;
+use Psr\Http\Message\ResponseInterface;
+use stic\ProxyPayPHP\Exception\ApiException;
+use stic\ProxyPayPHP\Exception\ProxyPayException;
 
-class ReferenceParams {
-	public $limit;
-	public $offset;
-	public $status;
-	public $q;
+/**
+ * Client for the ProxyPay (Multicaixa) REST API.
+ *
+ * @see https://developer.proxypay.co.ao/v1/
+ */
+final class ProxyPay
+{
+    private const REFERENCES_PATH = '/references';
 
-	public function __construct($limit = 20, $offset = 0, $status = "", $q = "") {
-		if(!is_int($limit)) {
-            throw new \InvalidArgumentException('Limit only accepts integers. Input was: '.$limit);
-		}
+    private const PAYMENTS_PATH = '/events/payments';
 
-		if(!is_int($offset)) {
-            throw new \InvalidArgumentException('Offset only accepts integers. Input was: '.$limit);
-		}
-		
-		$this->limit = $limit;
-		$this->offset = $offset;
-		$this->status = $offset;
-		$this->q = $q;
-	}
-}
+    private const AMOUNT_PATTERN = '/^\d{1,8}\.\d{2}$/';
 
-class PaymentParams {
-	public $limit;
-	public $offset;
+    private const EXPIRY_DATE_FORMAT = 'Y-m-d';
 
-	public function __construct($limit = 100, $offset = 0) {
-        if(!is_int($limit)) {
-            throw new \InvalidArgumentException('Limit only accepts integers. Input was: '.$limit);
-		}
+    private Config $config;
 
-		if(!is_int($offset)) {
-            throw new \InvalidArgumentException('Offset only accepts integers. Input was: '.$limit);
-		}
-		
-		$this->limit = $limit;
-		$this->offset = $offset;
-	}
-}
+    private ClientInterface $http;
 
-class ProxyPay {
-	protected $config;
-	// ProxyPay constructor
-	public function __construct($config) {
-		$caFile = __DIR__.'/../res/cacert.pem';
-		if(!array_key_exists('producao', $config)) {
-			$config['producao'] = false;
-		}
-		$apiUrl = $config['producao'] 
-		? "https://api.proxypay.co.ao" 
-		: "https://api.sandbox.proxypay.co.ao";
-		$this->config = (object) [
-			"host" =>  $apiUrl,
-			"apikey" => base64_encode("api:" . $config['apikey']),
-			"certificate" =>  $caFile ?? $config['certificate']
-		];
-	}
+    /**
+     * @param Config|array<string, mixed> $config Configuration object or array
+     *        (see Config::fromArray()).
+     * @param ClientInterface|null        $httpClient Optional HTTP client, useful for testing.
+     */
+    public function __construct($config, ?ClientInterface $httpClient = null)
+    {
+        $this->config = $config instanceof Config ? $config : Config::fromArray((array) $config);
 
-	/** 
-	* Create the headers 
-	* @var $data
-	*/
-	function create_headers($data) {
-		return [
-			'Authorization'  => 'Basic '. $this->config->apikey,
-			'Accept'         => 'application/vnd.proxypay.v1+json',
-			'Content-Type'   => 'application/json',
-			// 'Content-Length' => strlen($data),
-			"json" => true,
-		];
-	}
+        $this->http = $httpClient ?? new Client([
+            'verify' => $this->config->certificate(),
+            'timeout' => $this->config->timeout(),
+            'http_errors' => false,
+        ]);
+    }
 
-	/*
-	* Method name: Generate.
-	* Description: It generates a new reference.
-	* params: data - An object containing all information needed to generate a new reference.
-	*/
-	public function GenerateReference($data) {
-		// Send an asynchronous request.
-		$request = new Request('POST', 
-			$this->config->host . "/references", 
-			$this->create_headers($data), 
-			json_encode($data)
-		);
-		$client = new Client([
-			'verify' => $this->config->certificate,
-		]);
+    public function config(): Config
+    {
+        return $this->config;
+    }
 
-		$promise = $client->sendAsync($request)
-		->then(function ($response) {
-			return $response->getBody()->getContents();
-		}, function (Exception $e) {
-			return $e->getMessage();
-		});
-		return $promise->wait();
-	}
+    /**
+     * Creates a new payment reference.
+     *
+     * @param array<string, mixed> $data Either ["reference" => [...]] or the reference fields directly.
+     *
+     * @return array<string, mixed> Decoded response, e.g. ["reference" => [...]].
+     */
+    public function generateReference(array $data): array
+    {
+        $payload = $this->normalizeReferencePayload($data);
 
-	/**
-	* Method name: GetAll.
-	* Description: This method returns all references.
-	* @var params: N/A
-	*/
-	public function GetAllReferences($params=null){
-		if(!$params) {
-			$params = new ReferenceParams();
-		}else{
-			if(!is_array($params)) {
-				throw new \InvalidArgumentException('Function only accepts an array. Input was: '.$params);
-			}
+        return $this->request('POST', self::REFERENCES_PATH, [], $payload);
+    }
 
-			if(gettype($params) === 'array' ) {
-				$params = new ReferenceParams(...$params);
-			}
-		}
+    /**
+     * Lists references, optionally filtered by status or search term.
+     *
+     * @param ReferenceParams|array<string, mixed>|null $params
+     *
+     * @return array<string, mixed> Decoded response with "references" and "meta".
+     */
+    public function getAllReferences($params = null): array
+    {
+        return $this->request('GET', self::REFERENCES_PATH, $this->referenceParams($params)->toQuery());
+    }
 
-		// Reference to the ProxyPay this
-		$that = $this;
-		$query = "?limit=" .   $params->limit;
-		$query .= "&offset=" . $params->offset;
-		$query .= "&status=" . $params->status;
-		$query .= "&q=" . $params->q;
-		// Send an asynchronous request.
-		$request = new Request('GET', $this->config->host . "/references" . $query, $this->create_headers([]));
-		$client = new Client(['verify' => $this->config->certificate]);
-		$promise = $client->sendAsync($request)
-		->then(function ($response) {
-			return $response->getBody()->getContents();
-		}, function (Exception $e) {
-			return $e->getMessage();
-		});
-		return $promise->wait();
-	}
+    /**
+     * @return array<string, mixed> Decoded response with a "reference" key.
+     */
+    public function getReference(string $id): array
+    {
+        return $this->request('GET', self::REFERENCES_PATH . '/' . rawurlencode($this->requireId($id)));
+    }
 
-	/*
-	* Method name: GetAll.
-	* Description: This method returns and object with the specified reference.
-	* params: id - A string
-	*/
-	public function GetOneReference($id) {
-		// Reference to the ProxyPay this
-		$that = $this;
-		// Send an asynchronous request.
-		$request = new Request('GET', $this->config->host . "/references/" . $id, $this->create_headers([]));
-		$client = new Client(['verify' => $this->config->certificate]);
+    /**
+     * Fetches unacknowledged payment events.
+     *
+     * @param PaymentParams|array<string, mixed>|null $params
+     *
+     * @return array<string, mixed> Decoded response with a "payments" key.
+     */
+    public function fetchNewPayments($params = null): array
+    {
+        return $this->request('GET', self::PAYMENTS_PATH, $this->paymentParams($params)->toQuery());
+    }
 
-		$promise = $client->sendAsync($request)
-		->then(function ($response) {
-			return $response->getBody()->getContents();
-		},function (Exception $e) {
-			return $e->getMessage();
-		});
-		return $promise->wait();
-	}
+    /**
+     * Acknowledges a single payment event as processed.
+     */
+    public function acknowledgePayment(string $id): void
+    {
+        $this->request('DELETE', self::PAYMENTS_PATH . '/' . rawurlencode($this->requireId($id)));
+    }
 
-	/*
-	* Method name: FetchNewPayments.
-	* Description: This method returns and object with all payments made.
-	* params: N / A
-	*/
-	public function FetchNewPayments($params=null) {
-		if(!$params) {
-			$params = new PaymentParams();
-		}else{
-			if(!is_array($params)) {
-				throw new \InvalidArgumentException('Function only accepts an array. Input was: '.$params);
-			}
-			if(gettype($params) === 'array' ) {
-				$params = new PaymentParams(...$params);
-			}
-		}
+    /**
+     * Acknowledges several payment events as processed.
+     *
+     * A single id may be passed as a string; the legacy call
+     * AcknowledgePayments('id') keeps working because PHP method names are
+     * case-insensitive.
+     *
+     * @param array<int, string>|string $ids
+     */
+    public function acknowledgePayments($ids): void
+    {
+        if (is_string($ids)) {
+            $this->acknowledgePayment($ids);
 
-		$query = "?n=" .  $params->limit;
-		$query .= "&offset=" . $params->offset;
+            return;
+        }
 
-		// Send an asynchronous request.
-		$request = new Request('GET', $this->config->host . "/events/payments" . $query, $this->create_headers([]));
-		$client = new Client(['verify' => $this->config->certificate]);
-		$promise = $client->sendAsync($request)
-		->then(function ($response) {
-			return $response->getBody()->getContents();
-		}, function (Exception $e) {
-			return $e->getMessage();
-		});
-		return $promise->wait();
-	}	
+        if (!is_array($ids)) {
+            throw new InvalidArgumentException(
+                'Payment ids must be a string or an array, got: ' . get_debug_type($ids)
+            );
+        }
 
-	/*
-	* Method name: Acknowledge Payment.
-	* Description: This method acknowledges that a specific payment has been processed..
-	* params: paymentid - This parameter can be a string or an array with all ids that need to be
-	* acknowledged
-	*/
-	public function AcknowledgePayments($ids=null) {
-		// Check if paymentid is a string for just a single payment or an array for 
-		// multiple payments
-		$multipleIds = null;
-		if(gettype($ids) === "string"){
-			$paymentId = $ids;
-			$multipleIds = null;
-		} else if(gettype($ids) === "array" && count($ids) > 0){
-			$paymentId = '';
-			$multipleIds = ["ids" => $ids];
-		} else if(gettype($ids) === "object" && count($ids) > 0){
-			$paymentId = '';
-			$multipleIds = ["ids" => $ids];
-		}
+        if ($ids === []) {
+            throw new InvalidArgumentException('At least one payment id is required.');
+        }
 
-		$request = new Request('DELETE', 
-			$this->config->host . "/events/payments/" . $paymentId, 
-			$this->create_headers([]),
-			json_encode($multipleIds)
-		);
-		$client = new Client(['verify' => $this->config->certificate]);
-		$promise = $client->sendAsync($request)
-		->then(function ($response) {
-			return $response->getBody()->getContents();
-		}, function (Exception $e) {
-			return $e->getMessage();
-		});
-		return $promise->wait();
+        $ids = array_values(array_map(
+            fn ($id): string => $this->requireId((string) $id),
+            $ids
+        ));
 
-	}
+        $this->request('DELETE', self::PAYMENTS_PATH, [], ['ids' => $ids]);
+    }
+
+    /**
+     * @param array<string, mixed> $query
+     * @param array<string, mixed>|null $body
+     *
+     * @return array<string, mixed>
+     */
+    private function request(string $method, string $path, array $query = [], ?array $body = null): array
+    {
+        $options = [
+            'headers' => $this->createHeaders(),
+            'http_errors' => false,
+        ];
+
+        if ($query !== []) {
+            $options['query'] = $query;
+        }
+
+        if ($body !== null) {
+            $options['json'] = $body;
+        }
+
+        try {
+            $response = $this->http->request($method, $this->config->baseUrl() . $path, $options);
+        } catch (GuzzleException $exception) {
+            throw new ProxyPayException(
+                'Could not reach the ProxyPay API: ' . $exception->getMessage(),
+                0,
+                $exception
+            );
+        }
+
+        return $this->decodeResponse($response);
+    }
+
+    /**
+     * @return array<string, string>
+     */
+    private function createHeaders(): array
+    {
+        return [
+            'Authorization' => $this->config->authorizationHeader(),
+            'Accept' => Config::ACCEPT_HEADER,
+            'Content-Type' => 'application/json',
+        ];
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function decodeResponse(ResponseInterface $response): array
+    {
+        $status = $response->getStatusCode();
+        $contents = (string) $response->getBody();
+
+        if ($status >= 400) {
+            throw new ApiException($status, $this->decodeBody($contents));
+        }
+
+        if ($status === 204 || trim($contents) === '') {
+            return [];
+        }
+
+        $decoded = json_decode($contents, true);
+
+        if (json_last_error() !== JSON_ERROR_NONE || !is_array($decoded)) {
+            throw new ProxyPayException(
+                'Invalid JSON received from ProxyPay: ' . json_last_error_msg()
+            );
+        }
+
+        return $decoded;
+    }
+
+    /**
+     * @return array<string, mixed>|string
+     */
+    private function decodeBody(string $contents)
+    {
+        if (trim($contents) === '') {
+            return '';
+        }
+
+        $decoded = json_decode($contents, true);
+
+        return is_array($decoded) ? $decoded : $contents;
+    }
+
+    /**
+     * @param array<string, mixed> $data
+     *
+     * @return array<string, mixed>
+     */
+    private function normalizeReferencePayload(array $data): array
+    {
+        $reference = isset($data['reference']) && is_array($data['reference'])
+            ? $data['reference']
+            : $data;
+
+        if ($reference === []) {
+            throw new InvalidArgumentException('Reference data cannot be empty.');
+        }
+
+        if (!isset($reference['amount'])) {
+            throw new InvalidArgumentException('Reference "amount" is required.');
+        }
+
+        $amount = (string) $reference['amount'];
+
+        if (!preg_match(self::AMOUNT_PATTERN, $amount)) {
+            throw new InvalidArgumentException(
+                'Amount must be a string with units and two decimals (e.g. "25000.00"), got: ' . $amount
+            );
+        }
+
+        if (!isset($reference['expiry_date'])) {
+            throw new InvalidArgumentException('Reference "expiry_date" is required.');
+        }
+
+        $expiryDate = (string) $reference['expiry_date'];
+        $date = \DateTimeImmutable::createFromFormat('!' . self::EXPIRY_DATE_FORMAT, $expiryDate);
+
+        if ($date === false || $date->format(self::EXPIRY_DATE_FORMAT) !== $expiryDate) {
+            throw new InvalidArgumentException(
+                'Expiry date must use the YYYY-MM-DD format, got: ' . $expiryDate
+            );
+        }
+
+        if (isset($reference['custom_fields'])) {
+            if (!is_array($reference['custom_fields'])) {
+                throw new InvalidArgumentException('"custom_fields" must be an array of strings.');
+            }
+
+            foreach ($reference['custom_fields'] as $key => $value) {
+                if (!is_scalar($value) && $value !== null) {
+                    throw new InvalidArgumentException(
+                        'Custom field "' . $key . '" must be a string.'
+                    );
+                }
+
+                $reference['custom_fields'][$key] = (string) $value;
+            }
+        }
+
+        $reference['amount'] = $amount;
+        $reference['expiry_date'] = $expiryDate;
+
+        return ['reference' => $reference];
+    }
+
+    /**
+     * @param ReferenceParams|array<string, mixed>|null $params
+     */
+    private function referenceParams($params): ReferenceParams
+    {
+        if ($params instanceof ReferenceParams) {
+            return $params;
+        }
+
+        if ($params === null) {
+            return new ReferenceParams();
+        }
+
+        return ReferenceParams::fromArray($this->toAssoc($params));
+    }
+
+    /**
+     * @param PaymentParams|array<string, mixed>|null $params
+     */
+    private function paymentParams($params): PaymentParams
+    {
+        if ($params instanceof PaymentParams) {
+            return $params;
+        }
+
+        if ($params === null) {
+            return new PaymentParams();
+        }
+
+        return PaymentParams::fromArray($this->toAssoc($params));
+    }
+
+    /**
+     * Converts a positional array (legacy style) into an associative one.
+     *
+     * @param mixed $params
+     *
+     * @return array<string, mixed>
+     */
+    private function toAssoc($params): array
+    {
+        if (!is_array($params)) {
+            throw new InvalidArgumentException(
+                'Parameters must be an array or a params object, got: ' . get_debug_type($params)
+            );
+        }
+
+        if ($params === [] || array_keys($params) !== range(0, count($params) - 1)) {
+            return $params;
+        }
+
+        $names = ['limit', 'offset', 'status', 'q'];
+
+        return array_combine(array_slice($names, 0, count($params)), array_values($params));
+    }
+
+    private function requireId(string $id): string
+    {
+        $id = trim($id);
+
+        if ($id === '') {
+            throw new InvalidArgumentException('Identifier cannot be empty.');
+        }
+
+        return $id;
+    }
 }
