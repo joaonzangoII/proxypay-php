@@ -1,0 +1,14 @@
+<?xml version="1.0"?>
+<ruleset name="ProxyPay PHP">
+    <description>PSR-12 coding standard for the ProxyPay client.</description>
+
+    <file>src</file>
+    <file>tests</file>
+    <file>demo</file>
+
+    <arg name="colors"/>
+    <arg value="p"/>
+    <arg name="warning-severity" value="0"/>
+
+    <rule ref="PSR12"/>
+</ruleset>

@@ -1,38 +1,52 @@
 <?php
-namespace stic\Demo\ProxyPayPHP;
-require '../vendor/autoload.php';
+
+/**
+ * Simple usage example.
+ *
+ * Run with:
+ *   PROXYPAY_API_KEY=your-key PROXYPAY_PRODUCTION=false php demo/index.php
+ */
+
+declare(strict_types=1);
+
+require __DIR__ . '/../vendor/autoload.php';
+
+use stic\ProxyPayPHP\Exception\ApiException;
 use stic\ProxyPayPHP\ProxyPay;
 
+$apiKey = getenv('PROXYPAY_API_KEY');
+
+if ($apiKey === false || $apiKey === '') {
+    fwrite(STDERR, "Set the PROXYPAY_API_KEY environment variable first.\n");
+    exit(1);
+}
+
 $proxyPay = new ProxyPay([
-    'apikey' => '', // trocar com uma key válida
-    'certificate' => 'cacert-2020-07-22.pem', // trocar com um pem válido
-    'producao' => false, // default false
+    'api_key' => $apiKey,
+    'production' => filter_var(getenv('PROXYPAY_PRODUCTION') ?: 'false', FILTER_VALIDATE_BOOLEAN),
 ]);
 
-$data = ([
-	"reference" => [
-		"amount"=> "100.00",
-		"expiry_date" => "2020-08-15",
-		"custom_fields"=> [
-			"invoice"=> "2020/002",
-			"name"=> "Joao Nzango",
-            "email"=> "", // trocar com um email válido
-            "description"=> "",
-            "cellphone"=> "" // trocar com um telefoneválido
-        ]
-    ]
-]);  
+try {
+    $reference = $proxyPay->generateReference([
+        'reference' => [
+            'amount' => getenv('PROXYPAY_AMOUNT') ?: '100.00',
+            'expiry_date' => date('Y-m-d', strtotime('+7 days')),
+            'custom_fields' => [
+                'invoice' => getenv('PROXYPAY_INVOICE') ?: 'DEMO/001',
+                'name' => getenv('PROXYPAY_CUSTOMER') ?: 'Cliente Demo',
+            ],
+        ],
+    ]);
 
-// $proxyPay->GenerateReference($data);
-// $proxyPay->GetOneReference("9y1mI8fv6kaxUag6Wu");
-$proxyPay->GetAllReferences()
-->then(function ($response) {
-    "Here " . $response->getBody();
-}, function (ClientException $e) {
-    $response = [];
-    echo $e->getMessage();
-    // $response->data = $e->getMessage();
-    return $response;
-});
-// $proxyPay->FetchNewPayments();
-// $proxyPay->AcknowledgePayments();
+    echo "Reference created:\n";
+    print_r($reference['reference'] ?? $reference);
+
+    echo "\nPending payments:\n";
+    print_r($proxyPay->fetchNewPayments(['limit' => 10])['payments'] ?? []);
+
+    echo "\nReferences (paid):\n";
+    print_r($proxyPay->getAllReferences(['status' => 'paid', 'limit' => 10])['references'] ?? []);
+} catch (ApiException $exception) {
+    fwrite(STDERR, $exception->getMessage() . "\n");
+    exit(2);
+}

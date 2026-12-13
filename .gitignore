@@ -1,4 +1,10 @@
-vendor
+/vendor/
+/build/
+/.phpunit.cache/
+.phpunit.result.cache
+composer.phar
 *.rar
-*.zip  
+*.zip
 demo2
+.idea/
+.vscode/
